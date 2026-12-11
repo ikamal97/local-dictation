@@ -28,7 +28,7 @@ final class Dictation {
     private var segmentTimer: Timer?
     private var segmentCount = 0
 
-    private let frame = 480                 // 30 ms at 16 kHz
+    private static let frame = 480                 // 30 ms at 16 kHz
     private let minSegmentSeconds = 4.0
     private let pauseFrames = 20            // 600 ms of quiet ends a segment
     /// Earlier segments the cleanup model sees when cleaning the next one.
@@ -97,24 +97,35 @@ final class Dictation {
         return rules.applyDictionary(parts.map(\.text).filter { !$0.isEmpty }.joined(separator: " "))
     }
 
-    private static func loudestFrame(_ samples: [Float], frame: Int) -> Float {
-        stride(from: 0, to: max(samples.count - frame + 1, 0), by: frame).map { i -> Float in
+    private static func frameRMS(_ samples: ArraySlice<Float>) -> [Float] {
+        stride(from: samples.startIndex, to: samples.endIndex - frame + 1, by: frame).map { i in
             var sum: Float = 0
             for s in samples[i..<i + frame] { sum += s * s }
             return (sum / Float(frame)).squareRoot()
-        }.max() ?? 0
+        }
+    }
+
+    /// Require 120 ms of activity within 180 ms. A key click or the recording
+    /// chime can exceed the level threshold briefly even on a silent take.
+    static func hasSpeech(_ samples: [Float], preRoll: Int) -> Bool {
+        let levels = frameRMS(samples.dropFirst(preRoll))
+        var active = 0
+        for i in levels.indices {
+            if levels[i] > 0.005 { active += 1 }
+            if i >= 6 && levels[i - 6] > 0.005 { active -= 1 }
+            if active >= 4 { return true }
+        }
+        return false
     }
 
     private func cutAtPause() {
+        let frame = Self.frame
         let now = audio.currentIndex
         let minLen = Int(minSegmentSeconds * AudioCapture.sampleRate)
         guard now - committed > minLen + pauseFrames * frame else { return }
         let window = audio.slice(from: committed, to: now)
-        let energies = stride(from: 0, to: window.count - frame + 1, by: frame).map { i -> Float in
-            var sum: Float = 0
-            for s in window[i..<i + frame] { sum += s * s }
-            return (sum / Float(frame)).squareRoot()
-        }
+        let energies = Self.frameRMS(window[...])
+        guard !energies.isEmpty else { return }
         let sorted = energies.sorted()
         let floor = sorted[sorted.count / 10]
         let threshold = max(0.004, floor * 3)
@@ -135,10 +146,9 @@ final class Dictation {
     private func enqueue(from: Int, to: Int) {
         guard to - from > Int(0.2 * AudioCapture.sampleRate) else { return }
         let samples = audio.slice(from: from, to: to)
-        // Speech models hallucinate on silence ("Thank you."), so skip segments with no speech.
-        let peak = Self.loudestFrame(samples, frame: frame)
-        guard peak > 0.005 else {
-            Log.info("segment skipped: silence (peak RMS \(String(format: "%.5f", peak)))")
+        // Keep pre-roll for recognition, but only live audio can trigger it.
+        guard Self.hasSpeech(samples, preRoll: max(0, liveIndex - from)) else {
+            Log.info("segment skipped: no sustained speech")
             return
         }
         let previous = pipeline
