@@ -10,6 +10,30 @@ final class Cleaner {
     private var vocab: OpaquePointer?
     private var sampler: UnsafeMutablePointer<llama_sampler>?
 
+    private var lastDecodeMs = 0.0
+
+    /// After idle, pay for a cold Metal dispatch while the user is speaking.
+    /// Keep this on the same serial queue as real requests.
+    func prepareForTake() {
+        queue.async {
+            guard self.context != nil, nowMs() - self.lastDecodeMs > 30_000 else { return }
+            _ = self.generate("Hello.", newWords: 1, tokenLimit: 1)
+        }
+    }
+
+    /// Release Metal resources before llama.cpp tears down the device at exit.
+    func shutdown() {
+        queue.sync {
+            if let sampler { llama_sampler_free(sampler) }
+            if let context { llama_free(context) }
+            if let model { llama_model_free(model) }
+            sampler = nil
+            context = nil
+            model = nil
+            vocab = nil
+        }
+    }
+
     var isLoaded: Bool { queue.sync { context != nil } }
 
     func load(path: URL) throws {
@@ -25,6 +49,7 @@ final class Cleaner {
             cparams.n_ctx = 4096
             cparams.n_batch = 2048
             guard let context = llama_init_from_model(model, cparams) else {
+                llama_model_free(model)
                 throw NSError(domain: "Cleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: "could not create context"])
             }
             let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params())
@@ -60,14 +85,15 @@ final class Cleaner {
         }
     }
 
-    private func generate(_ raw: String, continuing prefix: String = "", newWords: Int) -> String {
+    private func generate(_ raw: String, continuing prefix: String = "", newWords: Int, tokenLimit: Int? = nil) -> String {
         guard let context, let vocab, let sampler else { return "" }
+        defer { lastDecodeMs = nowMs() }
         llama_memory_clear(llama_get_memory(context), true)
         llama_sampler_reset(sampler)
 
         let prompt = "### Input:\n\(raw)\n\n### Output:\n\(prefix)"
         var tokens = tokenize(prompt)
-        let maxNew = Int(Double(newWords) * 2.5) + 32
+        let maxNew = tokenLimit ?? (Int(Double(newWords) * 2.5) + 32)
         var output = ""
         var pieceBytes: [UInt8] = []
 
