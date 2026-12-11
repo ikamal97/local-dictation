@@ -23,8 +23,7 @@ final class Overlay {
     private var hideWork: DispatchWorkItem?
     private var checkWork: DispatchWorkItem?
     private let levelSource: () -> Float
-    /// Whether the pill should be on screen. Window alpha is mid-animation too often to say.
-    private var wantsVisible = false
+    private var wantsVisible: Bool { model.phase != .hidden }
 
     init(levelSource: @escaping () -> Float) {
         self.levelSource = levelSource
@@ -39,9 +38,9 @@ final class Overlay {
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.contentView = NSHostingView(rootView: OverlayView(model: model))
-        panel.alphaValue = 0
+        panel.animationBehavior = .none
 
         // Space switches (entering or leaving a full-screen app) and display changes can
         // drop the panel or leave it on the wrong screen; put it back while it is in use.
@@ -58,20 +57,25 @@ final class Overlay {
         }
     }
 
+    /// Clipboard and dictionary notices must never end a live recording or processing UI.
+    func notice(_ phase: Phase) {
+        guard !model.phase.isRecording, model.phase != .processing else { return }
+        show(phase)
+    }
+
     func show(_ phase: Phase) {
         hideWork?.cancel()
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { model.phase = phase }
-
-        switch phase {
-        case .hidden:
-            fadeOut()
+        checkWork?.cancel()
+        let appearing = !wantsVisible
+        model.phase = phase
+        if phase.isRecording { startLevels() } else { stopLevels() }
+        guard wantsVisible else {
+            panel.orderOut(nil)
             return
-        case .recording:
-            startLevels()
-        default:
-            stopLevels()
         }
-        fadeIn()
+        if appearing || phase.isRecording { position() }
+        panel.orderFrontRegardless()
+        scheduleCheck()
 
         let linger: Double? = switch phase {
         case .done: 0.7
@@ -87,69 +91,39 @@ final class Overlay {
         }
     }
 
-    private func fadeIn() {
-        let appearing = !wantsVisible
-        wantsVisible = true
-        // Re-place on every recording start too, so a pill left on another display moves over.
-        if appearing || model.phase.isRecording { position() }
-        // Always re-order: the panel can be off screen even when its alpha is already 1.
-        panel.orderFrontRegardless()
-        if panel.alphaValue < 1 {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.12
-                panel.animator().alphaValue = 1
-            }
-        }
-        scheduleCheck()
-    }
-
-    private func fadeOut() {
-        wantsVisible = false
-        checkWork?.cancel()
-        stopLevels()
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.2
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor in
-                guard let self, !self.wantsVisible else { return }
-                self.panel.orderOut(nil)
-            }
-        })
-    }
-
     private func reassert(_ reason: String) {
         guard wantsVisible else { return }
         position()
         panel.orderFrontRegardless()
-        panel.alphaValue = 1
         scheduleCheck(reason: reason)
     }
 
     /// Shortly after showing, confirm the window server actually has the pill on screen;
     /// if not, log why and show it again.
-    private func scheduleCheck(reason: String = "show", retry: Bool = true) {
+    private func scheduleCheck(reason: String = "show", attempt: Int = 0) {
         checkWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsVisible else { return }
             let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(self.panel.windowNumber))
                 as? [[String: Any]])?.first
             let onScreen = info?[kCGWindowIsOnscreen as String] as? Bool ?? false
-            guard !onScreen || !self.panel.isOnActiveSpace else { return }
+            guard !onScreen || !self.panel.isOnActiveSpace || !self.panel.occlusionState.contains(.visible) else { return }
             let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
             Log.info("overlay: not on screen after \(reason) (cgOnscreen \(onScreen), activeSpace \(self.panel.isOnActiveSpace), frontmost \(app), frame \(self.panel.frame)); re-showing")
+            // Reattach to the current Space. Ordering an already-ordered window
+            // forward alone can leave it stranded on the previous Space.
+            self.panel.orderOut(nil)
             self.position()
             self.panel.orderFrontRegardless()
-            self.panel.alphaValue = 1
-            if retry { self.scheduleCheck(reason: "retry", retry: false) }
+            if attempt < 3 { self.scheduleCheck(reason: "retry", attempt: attempt + 1) }
         }
         checkWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + [0.10, 0.20, 0.40, 0.80][attempt], execute: work)
     }
 
     /// Bottom-center of the screen the user is typing on, just above the Dock.
     private func position() {
-        let found = Self.frontmostWindowScreen()
+        let found = NSScreen.screens.count == 1 ? NSScreen.screens.first : Self.frontmostWindowScreen()
         if found == nil {
             Log.info("overlay: no window found for \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"); using mouse screen")
         }

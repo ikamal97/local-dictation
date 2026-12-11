@@ -26,12 +26,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var corrections = CorrectionWatcher { [weak self] learned in self?.learn(learned) }
 
     private var current: Dictation?
-    private var keyDownAt = 0.0
+    private weak var latestTake: Dictation?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        cleaner.shutdown()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpMainMenu()
         setUpStatusItem()
         setIcon(.idle)
+        _ = overlay // Build the hosting view before the first shortcut.
         startSound?.volume = 0.3
 
         audio.preferredDeviceUID = model.inputDeviceUID.isEmpty ? nil : model.inputDeviceUID
@@ -90,18 +95,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch event {
         case .start:
             guard model.isReady, current == nil else { return }
-            keyDownAt = nowMs()
+            let keyDownAt = nowMs()
             corrections.stop()
             let dictation = Dictation(audio: audio, transcriber: transcriber, cleaner: cleaner, rules: rules,
                                       cleanupEnabled: model.cleanupEnabled, keepAudio: model.saveHistory && model.saveAudio)
             current = dictation
+            latestTake = dictation
+            overlay.show(.recording(handsFree: false))
+            if model.cleanupEnabled { cleaner.prepareForTake() }
             rules.reloadIfChanged()
             DispatchQueue.global(qos: .userInitiated).async {
                 let ctx = ContextCapture.capture()
                 DispatchQueue.main.async { dictation.context = ctx }
             }
             Log.info("dictation: start (key-down to recording \(String(format: "%.1f", nowMs() - keyDownAt)) ms)")
-            overlay.show(.recording(handsFree: false))
             setIcon(.recording)
             if model.startSound {
                 startSound?.stop()
@@ -124,22 +131,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Log.info("dictation: cancelled")
         case .finish:
             guard let dictation = current else { return }
+            let releasedAt = nowMs()
+            dictation.stopRecording()
             current = nil
             setIcon(.processing)
             overlay.show(.processing)
-            let releasedAt = nowMs()
             Task { @MainActor in
                 let transcript = await dictation.finish()
                 let text = self.rules.fit(transcript, to: dictation.context)
+                let isLatest = self.latestTake === dictation
                 let latency = Int(nowMs() - releasedAt)
                 if dictation.noAudio {
-                    self.overlay.show(.message("No audio from the microphone"))
+                    if isLatest { self.overlay.show(.message("No audio from the microphone")) }
                 } else if text.trimmingCharacters(in: .whitespaces).isEmpty {
-                    self.overlay.show(.message("Didn't catch that"))
+                    if isLatest { self.overlay.show(.message("Didn't catch that")) }
                 } else {
                     Inserter.insert(text)
-                    self.overlay.show(.done("Inserted"))
-                    if self.model.learnCorrections { self.corrections.watch(text) }
+                    if isLatest { self.overlay.show(.done("Inserted")) }
+                    if isLatest && self.model.learnCorrections { self.corrections.watch(text) }
                     self.remember(transcript)
                     if self.model.saveHistory {
                         let appName = HistoryStore.appName(forBundleID: dictation.context.bundleID)
@@ -154,7 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                 }
-                self.setIcon(.idle)
+                if isLatest { self.setIcon(.idle) }
                 Log.info("dictation: done, release to paste \(latency) ms, \(text.split(separator: " ").count) words")
             }
         }
@@ -168,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Log.info("dictionary: learned \"\(c.from)\" → \"\(c.to)\"")
         }
         let names = learned.map { "“\($0.to)”" }.joined(separator: ", ")
-        overlay.show(.learned("Added \(names) to dictionary"))
+        overlay.notice(.learned("Added \(names) to dictionary"))
     }
 
     // MARK: - Last transcript
@@ -179,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func pasteLast() {
-        guard !lastTranscript.isEmpty else { return overlay.show(.message("No transcript yet")) }
+        guard !lastTranscript.isEmpty else { return overlay.notice(.message("No transcript yet")) }
         let transcript = lastTranscript
         corrections.stop()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -193,17 +202,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ctx = ContextCapture.capture()
             DispatchQueue.main.async {
                 Inserter.insert(self.rules.fit(transcript, to: ctx))
-                self.overlay.show(.done("Pasted last transcript"))
+                self.overlay.notice(.done("Pasted last transcript"))
                 Log.info("paste-last: pasted \(transcript.split(separator: " ").count) words")
             }
         }
     }
 
     @objc private func copyLast() {
-        guard !lastTranscript.isEmpty else { return overlay.show(.message("No transcript yet")) }
+        guard !lastTranscript.isEmpty else { return overlay.notice(.message("No transcript yet")) }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lastTranscript, forType: .string)
-        overlay.show(.done("Copied last transcript"))
+        overlay.notice(.done("Copied last transcript"))
     }
 
     // MARK: - Menus

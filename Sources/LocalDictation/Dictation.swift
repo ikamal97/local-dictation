@@ -70,8 +70,8 @@ final class Dictation {
         audio.endTake()
     }
 
-    /// Finishes the take and returns the final text (empty if nothing was said).
-    func finish() async -> String {
+    /// Release the shared capture buffer before another key-down can start a take.
+    func stopRecording() {
         segmentTimer?.invalidate()
         let end = audio.currentIndex
         audioSeconds = Double(end - startIndex) / AudioCapture.sampleRate
@@ -80,11 +80,15 @@ final class Dictation {
             Log.info("dictation: no audio arrived from the microphone")
             audio.endTake()
             noAudio = true
-            return ""
+            return
         }
         enqueue(from: committed, to: end)
         if keepAudio { takeAudio = audio.slice(from: startIndex, to: end) }
         audio.endTake()
+    }
+
+    func finish() async -> String {
+        guard !noAudio else { return "" }
         let parts = await pipeline?.value ?? []
         segments = parts.map {
             .init(start: $0.range.lowerBound, end: $0.range.upperBound, asr: $0.asr, text: $0.text,
