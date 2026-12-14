@@ -1,11 +1,14 @@
 #!/bin/zsh
-# Runs the test suite with only the Command Line Tools installed (no Xcode), which
-# don't put Swift Testing on the default search paths.
+# Runs the test suite on both full Xcode and Command Line Tools-only Macs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-DEV=/Library/Developer/CommandLineTools/Library/Developer
-swift test \
-    -Xswiftc -F -Xswiftc "$DEV/Frameworks" \
-    -Xlinker -F -Xlinker "$DEV/Frameworks" \
-    -Xlinker -rpath -Xlinker "$DEV/Frameworks" \
-    -Xlinker -rpath -Xlinker "$DEV/usr/lib" "$@"
+if [[ "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" ]]; then
+    DEV=/Library/Developer/CommandLineTools/Library/Developer
+    swift test \
+        -Xswiftc -F -Xswiftc "$DEV/Frameworks" \
+        -Xlinker -F -Xlinker "$DEV/Frameworks" \
+        -Xlinker -rpath -Xlinker "$DEV/Frameworks" \
+        -Xlinker -rpath -Xlinker "$DEV/usr/lib" "$@"
+else
+    swift test "$@"
+fi
