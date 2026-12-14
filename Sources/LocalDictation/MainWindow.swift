@@ -108,6 +108,9 @@ private struct HomeView: View {
             VStack(alignment: .leading, spacing: 24) {
                 header
                 stats
+                if let prompt = model.activeAudioPrompt {
+                    activeAudioCard(prompt)
+                }
                 recent
                 shortcuts
             }
@@ -170,10 +173,45 @@ private struct HomeView: View {
         }
     }
 
+    private func activeAudioCard(_ prompt: AudioPrompt) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Latest Audio Prompt").font(.headline)
+            HStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(.indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(prompt.mode.shortTitle) · \(prompt.formattedDuration)")
+                            .fontWeight(.medium)
+                        Text("Drag this chip or use Copy / Reveal to attach the temporary WAV.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onDrag {
+                    AudioPromptHandoff.dragItemProvider(for: prompt.url) ?? NSItemProvider()
+                }
+                Spacer()
+                Button("Copy WAV File") { model.onCopyAudioPrompt?() }
+                Button("Reveal in Finder") { model.onRevealAudioPrompt?() }
+                Button(role: .destructive) { model.onDiscardAudioPrompt?() } label: {
+                    Image(systemName: "trash")
+                }
+                .help("Discard temporary WAV")
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
     private var shortcuts: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Shortcuts").font(.headline)
-            ShortcutGrid()
+            ShortcutGrid(
+                showAudioPromptModes: model.audioPromptEnabled,
+                showAudioPromptHandoffShortcuts: model.audioPromptEnabled && model.audioPromptShortcutsEnabled
+            )
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
@@ -201,13 +239,31 @@ private struct StatCard: View {
 }
 
 private struct ShortcutGrid: View {
-    private let rows: [(String, String)] = [
-        ("fn", "Hold to dictate, release to insert"),
-        ("fn fn", "Double-tap for hands-free; tap fn to finish"),
-        ("esc", "Cancel the current dictation"),
-        ("⌃⌘V", "Paste last transcript"),
-        ("⌃⌘C", "Copy last transcript"),
-    ]
+    var showAudioPromptModes = false
+    var showAudioPromptHandoffShortcuts = false
+
+    private var rows: [(String, String)] {
+        var base: [(String, String)] = [
+            ("fn", "Hold to dictate, release to insert"),
+            ("fn fn", "Double-tap for hands-free; tap fn to finish"),
+            ("esc", "Cancel the current dictation"),
+            ("⌃⌘V", "Paste last transcript"),
+            ("⌃⌘C", "Copy last transcript"),
+        ]
+        if showAudioPromptModes {
+            base += [
+                ("⌥ fn", "Hold or double-tap for audio-only WAV prompt"),
+                ("⌃ fn", "Hold or double-tap for hybrid (transcript + WAV)"),
+            ]
+        }
+        if showAudioPromptHandoffShortcuts {
+            base += [
+                ("⌃⌘A", "Copy last audio WAV file to clipboard"),
+                ("⌃⌘R", "Reveal last audio WAV file in Finder"),
+            ]
+        }
+        return base
+    }
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
@@ -471,8 +527,44 @@ private struct SettingsView: View {
                 }
             }
 
+            SwiftUI.Section {
+                Toggle(isOn: $model.audioPromptEnabled) {
+                    Text("Enable audio & hybrid prompt modes")
+                    Text("Opt-in local WAV capture for audio-only and transcript + audio prompts. Off by default.")
+                }
+                if model.audioPromptEnabled {
+                    Picker("Default fn mode", selection: $model.defaultPromptMode) {
+                        ForEach(PromptMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    Toggle(isOn: $model.autoCopyAudioPrompt) {
+                        Text("Automatically copy audio WAV to clipboard")
+                        Text("Copies the WAV file right after an audio or hybrid take finishes so you can press ⌘V to attach.")
+                    }
+                    Toggle(isOn: $model.audioPromptShortcutsEnabled) {
+                        Text("Global audio handoff shortcuts")
+                        Text("Registers ⌃⌘A (copy WAV file) and ⌃⌘R (reveal in Finder). Hold or double-tap ⌥+fn (audio) and ⌃+fn (hybrid) anytime audio prompts are enabled.")
+                    }
+                    if !model.audioPromptShortcutConflicts.isEmpty {
+                        Label(
+                            "Could not register \(model.audioPromptShortcutConflicts.joined(separator: ", ")) — another app owns them. Use the menu bar or floating handoff pill instead.",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text("Audio Prompts")
+            } footer: {
+                Text("Audio prompt WAVs are stored temporarily on this Mac (15 min max, or 5 min and single-file only when history is off) and deleted on quit or Clear History. Normal fn transcript dictation always restores your clipboard.")
+            }
+
             SwiftUI.Section("Shortcuts") {
-                ShortcutGrid()
+                ShortcutGrid(
+                    showAudioPromptModes: model.audioPromptEnabled,
+                    showAudioPromptHandoffShortcuts: model.audioPromptEnabled && model.audioPromptShortcutsEnabled
+                )
             }
 
             SwiftUI.Section {

@@ -4,12 +4,13 @@ import Foundation
 /// segment is transcribed and cleaned in the background, so on release only the last
 /// segment is still pending.
 final class Dictation {
-    private let audio: AudioCapture
+    private(set) var mode: PromptMode
+    private let audio: any AudioCaptureSource
     private let transcriber: Transcriber
     private let cleaner: Cleaner
     private let rules: TextRules
     private let cleanupEnabled: Bool
-    private let keepAudio: Bool
+    private var keepAudio: Bool
 
     private let startIndex: Int
     /// End of the pre-roll; audio past this index was recorded during the take.
@@ -20,7 +21,9 @@ final class Dictation {
     private(set) var audioSeconds = 0.0
     /// True when the microphone delivered nothing during the take.
     private(set) var noAudio = false
-    /// The take's audio and per-segment results, kept when `keepAudio` is set.
+    /// True when sustained speech was detected in the live portion of the take.
+    private(set) var hasDetectedSpeech = false
+    /// The take's audio and per-segment results, kept when `keepAudio` or an audio prompt mode is set.
     private(set) var takeAudio: [Float] = []
     private(set) var segments: [TakeRecord.Segment] = []
     private var committed: Int
@@ -49,24 +52,48 @@ final class Dictation {
         var cleanupMs = 0
     }
 
-    init(audio: AudioCapture, transcriber: Transcriber, cleaner: Cleaner, rules: TextRules, cleanupEnabled: Bool, keepAudio: Bool = false) {
+    init(
+        audio: any AudioCaptureSource,
+        transcriber: Transcriber,
+        cleaner: Cleaner,
+        rules: TextRules,
+        cleanupEnabled: Bool,
+        keepAudio: Bool = false,
+        mode: PromptMode = .transcript
+    ) {
+        self.mode = mode
         self.audio = audio
         self.transcriber = transcriber
         self.cleaner = cleaner
         self.rules = rules
         self.cleanupEnabled = cleanupEnabled
-        self.keepAudio = keepAudio
+        self.keepAudio = keepAudio || mode.capturesAudioPrompt
         startIndex = audio.beginTake()
         liveIndex = audio.currentIndex
         committed = startIndex
-        segmentTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.cutAtPause()
+        if mode.transcribesText {
+            segmentTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                self?.cutAtPause()
+            }
+        }
+    }
+
+    func upgradeMode(to newMode: PromptMode) {
+        guard mode == .transcript, newMode != .transcript else { return }
+        mode = newMode
+        keepAudio = true
+        if !newMode.transcribesText {
+            segmentTimer?.invalidate()
+            segmentTimer = nil
+            pipeline?.cancel()
+            pipeline = nil
         }
     }
 
     func cancel() {
         segmentTimer?.invalidate()
         pipeline?.cancel()
+        takeAudio = []
         audio.endTake()
     }
 
@@ -82,13 +109,25 @@ final class Dictation {
             noAudio = true
             return
         }
-        enqueue(from: committed, to: end)
-        if keepAudio { takeAudio = audio.slice(from: startIndex, to: end) }
+        if mode.transcribesText {
+            enqueue(from: committed, to: end)
+        }
+        if keepAudio {
+            let captured = audio.slice(from: startIndex, to: end)
+            let preRoll = max(0, liveIndex - startIndex)
+            hasDetectedSpeech = Self.hasSpeech(captured, preRoll: preRoll)
+            if mode == .audioOnly && !hasDetectedSpeech {
+                takeAudio = []
+                Log.info("audio-prompt: skipped silent take")
+            } else {
+                takeAudio = captured
+            }
+        }
         audio.endTake()
     }
 
     func finish() async -> String {
-        guard !noAudio else { return "" }
+        guard !noAudio, mode.transcribesText else { return "" }
         let parts = await pipeline?.value ?? []
         segments = parts.map {
             .init(start: $0.range.lowerBound, end: $0.range.upperBound, asr: $0.asr, text: $0.text,

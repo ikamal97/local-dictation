@@ -62,6 +62,13 @@ window for history, a personal dictionary and settings:
 | <kbd>⌃</kbd><kbd>⌘</kbd><kbd>V</kbd> | Paste last transcript |
 | <kbd>⌃</kbd><kbd>⌘</kbd><kbd>C</kbd> | Copy last transcript |
 
+Opt-in **Audio-only (WAV)** and **Transcript + Audio (Hybrid)** prompt modes are off by default in
+**Settings → Audio Prompts** so existing `fn` and clipboard behavior stays unchanged. When enabled,
+hold or double-tap **`⌥`+`fn`** for audio-only WAV or **`⌃`+`fn`** for hybrid, and use **`⌃⌘A`** /
+**`⌃⌘R`** for explicit WAV file copy and Reveal in Finder handoff; see
+[`docs/AUDIO_PROMPTS.md`](docs/AUDIO_PROMPTS.md) for usage, temporary file lifetime, and the
+synthetic-audio composer compatibility test.
+
 ## How it works
 
 ```
@@ -124,7 +131,9 @@ open --env LOCALDICTATION_DEMO_AUDIO=$PWD/speech.wav /Applications/LocalDictatio
 
 Audio is processed only while you hold fn and never leaves the Mac. History, dictionary
 and models live in `~/Library/Application Support/LocalDictation`. History can be turned
-off or cleared in Settings.
+off or cleared in Settings. Optional audio prompt WAVs live in a private temporary folder,
+expire automatically (shorter single-file retention when history is off), and are deleted
+on quit or Clear History.
 
 ## Credits
 

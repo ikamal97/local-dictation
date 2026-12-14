@@ -19,6 +19,8 @@ final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [HistoryEntry] = []
     /// Saved take audio, named by history id and deleted along with its entry.
     let recordings = RecordingStore()
+    /// Hook run when history is cleared (used to also wipe temporary audio prompts).
+    var onClear: (() -> Void)?
 
     private var db: OpaquePointer?
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -64,6 +66,7 @@ final class HistoryStore: ObservableObject {
     func clear() {
         exec("DELETE FROM dictations")
         recordings.deleteAll()
+        onClear?()
         reload()
     }
 

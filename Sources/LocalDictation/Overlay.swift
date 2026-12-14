@@ -5,16 +5,25 @@ import SwiftUI
 /// It never takes focus or mouse events, so the target app keeps the cursor.
 @MainActor
 final class Overlay {
+    struct AudioReadyNotice: Equatable {
+        let prompt: AudioPrompt
+        let summary: String
+    }
+
     enum Phase: Equatable {
         case hidden
-        case recording(handsFree: Bool)
-        case processing
+        case recording(handsFree: Bool, mode: PromptMode = .transcript)
+        case processing(label: String = "Transcribing")
+        case audioReady(AudioReadyNotice)
         case done(String)
         case learned(String)
         case cancelled
         case message(String)
 
         var isRecording: Bool { if case .recording = self { true } else { false } }
+        var isProcessing: Bool { if case .processing = self { true } else { false } }
+        var isAudioReady: Bool { if case .audioReady = self { true } else { false } }
+        var isInteractive: Bool { isAudioReady }
     }
 
     private let model = OverlayModel()
@@ -25,8 +34,16 @@ final class Overlay {
     private let levelSource: () -> Float
     private var wantsVisible: Bool { model.phase != .hidden }
 
-    init(levelSource: @escaping () -> Float) {
+    init(
+        levelSource: @escaping () -> Float,
+        onCopyAudioFile: (() -> Void)? = nil,
+        onRevealAudioFile: (() -> Void)? = nil,
+        onDismissAudioReady: (() -> Void)? = nil
+    ) {
         self.levelSource = levelSource
+        model.onCopyAudioFile = onCopyAudioFile
+        model.onRevealAudioFile = onRevealAudioFile
+        model.onDismissAudioReady = onDismissAudioReady
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 340, height: 64),
             styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
@@ -59,26 +76,38 @@ final class Overlay {
 
     /// Clipboard and dictionary notices must never end a live recording or processing UI.
     func notice(_ phase: Phase) {
-        guard !model.phase.isRecording, model.phase != .processing else { return }
+        guard !model.phase.isRecording, !model.phase.isProcessing else { return }
         show(phase)
+    }
+
+    func dismissAudioReadyIfVisible() {
+        guard model.phase.isAudioReady else { return }
+        show(.hidden)
     }
 
     func show(_ phase: Phase) {
         hideWork?.cancel()
         checkWork?.cancel()
         let appearing = !wantsVisible
+        let previousWidth = panel.frame.width
         model.phase = phase
+        panel.ignoresMouseEvents = !phase.isInteractive
+        let targetWidth: CGFloat = phase.isAudioReady ? 500 : 340
+        if previousWidth != targetWidth {
+            panel.setContentSize(NSSize(width: targetWidth, height: 64))
+        }
         if phase.isRecording { startLevels() } else { stopLevels() }
         guard wantsVisible else {
             panel.orderOut(nil)
             return
         }
-        if appearing || phase.isRecording { position() }
+        if appearing || phase.isRecording || previousWidth != targetWidth { position() }
         panel.orderFrontRegardless()
         scheduleCheck()
 
         let linger: Double? = switch phase {
-        case .done: 0.7
+        case .audioReady: 12.0
+        case .done(let text): text.count > 20 ? 1.8 : 0.7
         case .learned: 2.5
         case .cancelled: 0.8
         case .message: 4.0
@@ -195,6 +224,9 @@ final class OverlayModel: ObservableObject {
     static let barCount = 28
     @Published var phase: Overlay.Phase = .hidden
     @Published var levels: [CGFloat] = Array(repeating: 0, count: barCount)
+    var onCopyAudioFile: (() -> Void)?
+    var onRevealAudioFile: (() -> Void)?
+    var onDismissAudioReady: (() -> Void)?
 }
 
 private struct OverlayView: View {
@@ -216,8 +248,16 @@ private struct OverlayView: View {
 
     @ViewBuilder private var content: some View {
         switch model.phase {
-        case .recording(let handsFree):
+        case .recording(let handsFree, let mode):
             HStack(spacing: 10) {
+                if let badge = mode.badgeLabel {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.indigo.opacity(0.85), in: Capsule())
+                }
                 PulsingDot()
                 Waveform(levels: model.levels)
                 if handsFree {
@@ -227,10 +267,34 @@ private struct OverlayView: View {
                         .transition(.opacity)
                 }
             }
-        case .processing:
+        case .processing(let text):
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small).tint(.white)
-                label("Transcribing")
+                label(text)
+            }
+        case .audioReady(let notice):
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.indigo)
+                    label(notice.summary)
+                }
+                .help("Drag WAV file into a composer")
+                .onDrag {
+                    AudioPromptHandoff.dragItemProvider(for: notice.prompt.url) ?? NSItemProvider()
+                }
+                pillButton("Copy File", action: { model.onCopyAudioFile?() })
+                pillButton("Reveal", action: { model.onRevealAudioFile?() })
+                Button {
+                    model.onDismissAudioReady?()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
             }
         case .done(let text):
             HStack(spacing: 6) {
@@ -261,6 +325,16 @@ private struct OverlayView: View {
         Text(text)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.white.opacity(0.9))
+    }
+
+    private func pillButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.white.opacity(0.16), in: Capsule())
+            .buttonStyle(.plain)
     }
 }
 

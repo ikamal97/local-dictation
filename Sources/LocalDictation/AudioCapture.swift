@@ -2,13 +2,21 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
+/// Minimal capture interface used by `Dictation`, allowing offline synthetic-audio tests.
+protocol AudioCaptureSource: AnyObject {
+    var currentIndex: Int { get }
+    func beginTake() -> Int
+    func slice(from: Int, to: Int) -> [Float]
+    func endTake()
+}
+
 /// Keeps the built-in microphone open and buffers 16 kHz mono audio, so a
 /// dictation can start without waiting for any audio device to spin up.
 ///
 /// While idle only the last `preRollSeconds` are kept. `beginTake()` returns the
 /// sample index where the take starts (including pre-roll); samples are then
 /// retained until `endTake()`.
-final class AudioCapture {
+final class AudioCapture: AudioCaptureSource {
     static let sampleRate: Double = 16_000
     private let preRollSeconds = 0.3
 
@@ -37,6 +45,8 @@ final class AudioCapture {
     /// the microphone with that file, played in real time from the start of each take.
     private let demoAudio = ProcessInfo.processInfo.environment["LOCALDICTATION_DEMO_AUDIO"].flatMap(AudioCapture.load)
     private var demoTimer: DispatchSourceTimer?
+
+    var hasDemoAudio: Bool { demoAudio != nil }
 
     /// UID of the input device to use; nil means the built-in microphone.
     var preferredDeviceUID: String? {
