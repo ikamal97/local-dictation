@@ -88,7 +88,7 @@ final class RecordingStore: @unchecked Sendable {
     let directory: URL
     private let queue = DispatchQueue(label: "recordings", qos: .utility)
 
-    init(directory: URL = Paths.support.appendingPathComponent("recordings")) {
+    init(directory: URL) {
         self.directory = directory
     }
 

@@ -18,14 +18,21 @@ struct HistoryEntry: Identifiable, Hashable {
 final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [HistoryEntry] = []
     /// Saved take audio, named by history id and deleted along with its entry.
-    let recordings = RecordingStore()
+    let recordings: RecordingStore
     /// Hook run when history is cleared (used to also wipe temporary audio prompts).
     var onClear: (() -> Void)?
 
     private var db: OpaquePointer?
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(url: URL = Paths.support.appendingPathComponent("history.sqlite")) {
+    convenience init() {
+        self.init(url: Paths.support.appendingPathComponent("history.sqlite"),
+                  recordingsDirectory: Paths.support.appendingPathComponent("recordings"))
+    }
+
+    // A custom database must never prune or clear the app's live recordings.
+    init(url: URL, recordingsDirectory: URL) {
+        recordings = RecordingStore(directory: recordingsDirectory)
         guard sqlite3_open(url.path, &db) == SQLITE_OK else {
             Log.info("history: could not open \(url.path)")
             return
