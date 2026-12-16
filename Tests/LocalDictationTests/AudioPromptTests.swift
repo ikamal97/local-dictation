@@ -71,7 +71,7 @@ struct AudioPromptTests {
 
         let model = AppModel(
             defaults: defaults,
-            history: HistoryStore(url: dbURL),
+            history: HistoryStore(url: dbURL, recordingsDirectory: dbURL.appendingPathExtension("recordings")),
             dictionary: DictionaryStore(url: dictURL)
         )
         #expect(!model.audioPromptEnabled)
@@ -92,7 +92,7 @@ struct AudioPromptTests {
 
         let reloaded = AppModel(
             defaults: defaults,
-            history: HistoryStore(url: dbURL),
+            history: HistoryStore(url: dbURL, recordingsDirectory: dbURL.appendingPathExtension("recordings")),
             dictionary: DictionaryStore(url: dictURL)
         )
         #expect(reloaded.audioPromptEnabled)
@@ -385,7 +385,7 @@ struct AudioPromptTests {
 
         // Clearing HistoryStore invokes onClear and wipes all temp audio prompts.
         let remainingAfterClear = await MainActor.run { () -> Int in
-            let history = HistoryStore(url: dbURL)
+            let history = HistoryStore(url: dbURL, recordingsDirectory: dbURL.appendingPathExtension("recordings"))
             history.onClear = { store.purgeAll() }
             history.clear()
             return (try? FileManager.default.contentsOfDirectory(atPath: dir.path).count) ?? -1
