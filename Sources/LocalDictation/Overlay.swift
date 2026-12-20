@@ -26,11 +26,17 @@ final class Overlay {
         var isInteractive: Bool { isAudioReady }
     }
 
+    private static let defaultWidth: CGFloat = 340
+    private static let audioReadyWidth: CGFloat = 500
+    private static let panelHeight: CGFloat = 64
+
     private let model = OverlayModel()
-    private let panel: NSPanel
+    private var panel: NSPanel?
     private var levelTimer: Timer?
     private var hideWork: DispatchWorkItem?
     private var checkWork: DispatchWorkItem?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
     private let levelSource: () -> Float
     private var wantsVisible: Bool { model.phase != .hidden }
 
@@ -44,34 +50,41 @@ final class Overlay {
         model.onCopyAudioFile = onCopyAudioFile
         model.onRevealAudioFile = onRevealAudioFile
         model.onDismissAudioReady = onDismissAudioReady
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 64),
-            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        panel.isFloatingPanel = true
-        // Above full-screen apps' toolbar windows (level 26), which sit over .statusBar.
-        panel.level = .screenSaver
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.contentView = NSHostingView(rootView: OverlayView(model: model))
-        panel.animationBehavior = .none
 
-        // Space switches (entering or leaving a full-screen app) and display changes can
-        // drop the panel or leave it on the wrong screen; put it back while it is in use.
+        // Warm SwiftUI hosting once at launch without leaving an ordered-out NSPanel
+        // sitting in WindowServer where sleep/wake or display changes can evict it from
+        // native full-screen Spaces.
+        _ = NSHostingView(rootView: OverlayView(model: model))
+
+        // Space switches (entering or leaving a full-screen app), display changes, and
+        // sleep/wake can drop the panel or leave it on the wrong screen; put it back
+        // while it is in use.
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
-            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                MainActor.assumeIsolated { self?.reassert(note.name.rawValue) }
+        let workspaceEvents: [(Notification.Name, Bool)] = [
+            (NSWorkspace.activeSpaceDidChangeNotification, false),
+            (NSWorkspace.didActivateApplicationNotification, false),
+            (NSWorkspace.didWakeNotification, true),
+            (NSWorkspace.screensDidWakeNotification, true),
+            (NSWorkspace.sessionDidBecomeActiveNotification, true),
+        ]
+        for (name, forceRebuild) in workspaceEvents {
+            let token = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated { self?.reassert(note.name.rawValue, forceRebuild: forceRebuild) }
             }
+            workspaceObservers.append(token)
         }
-        NotificationCenter.default.addObserver(
+        let screenToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reassert("screens changed") }
+            MainActor.assumeIsolated { self?.reassert("screens changed", forceRebuild: true) }
         }
+        appObservers.append(screenToken)
+    }
+
+    deinit {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for token in workspaceObservers { workspace.removeObserver(token) }
+        for token in appObservers { NotificationCenter.default.removeObserver(token) }
     }
 
     /// Clipboard and dictionary notices must never end a live recording or processing UI.
@@ -89,20 +102,31 @@ final class Overlay {
         hideWork?.cancel()
         checkWork?.cancel()
         let appearing = !wantsVisible
-        let previousWidth = panel.frame.width
+        let previousWidth = panel?.frame.width
         model.phase = phase
-        panel.ignoresMouseEvents = !phase.isInteractive
-        let targetWidth: CGFloat = phase.isAudioReady ? 500 : 340
-        if previousWidth != targetWidth {
-            panel.setContentSize(NSSize(width: targetWidth, height: 64))
-        }
         if phase.isRecording { startLevels() } else { stopLevels() }
         guard wantsVisible else {
-            panel.orderOut(nil)
+            tearDownPanel()
             return
         }
-        if appearing || phase.isRecording || previousWidth != targetWidth { position() }
-        panel.orderFrontRegardless()
+
+        let targetWidth = Self.panelWidth(for: phase)
+        let targetScreen = Self.targetScreen()
+        let screenChanged = Self.screenChanged(from: panel?.screen, to: targetScreen)
+        let needsFreshPanel = panel == nil || appearing || panel?.isOnActiveSpace == false || screenChanged
+
+        if needsFreshPanel {
+            rebuildPanel(width: targetWidth, interactive: phase.isInteractive, on: targetScreen)
+        } else if let panel {
+            panel.ignoresMouseEvents = !phase.isInteractive
+            if previousWidth != targetWidth {
+                panel.setContentSize(NSSize(width: targetWidth, height: Self.panelHeight))
+            }
+            if phase.isRecording || previousWidth != targetWidth {
+                position(panel, on: targetScreen)
+            }
+            panel.orderFrontRegardless()
+        }
         scheduleCheck()
 
         let linger: Double? = switch phase {
@@ -120,53 +144,129 @@ final class Overlay {
         }
     }
 
-    private func reassert(_ reason: String) {
+    private func reassert(_ reason: String, forceRebuild: Bool = false) {
         guard wantsVisible else { return }
-        position()
-        panel.orderFrontRegardless()
+        let targetScreen = Self.targetScreen()
+        let screenChanged = Self.screenChanged(from: panel?.screen, to: targetScreen)
+        if forceRebuild || panel == nil || panel?.isOnActiveSpace == false || screenChanged {
+            rebuildPanel(width: Self.panelWidth(for: model.phase), interactive: model.phase.isInteractive, on: targetScreen)
+        } else if let panel {
+            position(panel, on: targetScreen)
+            panel.orderFrontRegardless()
+        }
         scheduleCheck(reason: reason)
     }
 
     /// Shortly after showing, confirm the window server actually has the pill on screen;
-    /// if not, log why and show it again.
+    /// if not, log why and rebuild the panel so WindowServer attaches a fresh window to
+    /// the active (including native full-screen) Space.
     private func scheduleCheck(reason: String = "show", attempt: Int = 0) {
         checkWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsVisible else { return }
-            let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(self.panel.windowNumber))
+            guard let panel = self.panel else {
+                self.rebuildPanel(width: Self.panelWidth(for: self.model.phase), interactive: self.model.phase.isInteractive)
+                if attempt < 3 { self.scheduleCheck(reason: "retry", attempt: attempt + 1) }
+                return
+            }
+            let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(panel.windowNumber))
                 as? [[String: Any]])?.first
             let onScreen = info?[kCGWindowIsOnscreen as String] as? Bool ?? false
-            guard !onScreen || !self.panel.isOnActiveSpace || !self.panel.occlusionState.contains(.visible) else { return }
+            let activeSpace = panel.isOnActiveSpace
+            let visible = panel.occlusionState.contains(.visible)
+            guard !onScreen || !activeSpace || !visible else { return }
             let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
-            Log.info("overlay: not on screen after \(reason) (cgOnscreen \(onScreen), activeSpace \(self.panel.isOnActiveSpace), frontmost \(app), frame \(self.panel.frame)); re-showing")
-            // Reattach to the current Space. Ordering an already-ordered window
-            // forward alone can leave it stranded on the previous Space.
-            self.panel.orderOut(nil)
-            self.position()
-            self.panel.orderFrontRegardless()
+            Log.info("overlay: not on screen after \(reason) (wid \(panel.windowNumber), cgOnscreen \(onScreen), activeSpace \(activeSpace), visible \(visible), frontmost \(app), frame \(panel.frame)); rebuilding")
+            self.rebuildPanel(width: Self.panelWidth(for: self.model.phase), interactive: self.model.phase.isInteractive)
             if attempt < 3 { self.scheduleCheck(reason: "retry", attempt: attempt + 1) }
         }
         checkWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + [0.10, 0.20, 0.40, 0.80][attempt], execute: work)
     }
 
+    private func rebuildPanel(width: CGFloat, interactive: Bool, on screen: NSScreen? = nil) {
+        tearDownPanel()
+        let targetScreen = screen ?? Self.targetScreen()
+        let frame = targetScreen.map { Self.panelFrame(forVisibleFrame: $0.visibleFrame, width: width) }
+            ?? NSRect(x: 0, y: 0, width: width, height: Self.panelHeight)
+        let fresh = makePanel(frame: frame, interactive: interactive)
+        panel = fresh
+        fresh.orderFrontRegardless()
+    }
+
+    private func tearDownPanel() {
+        guard let existing = panel else { return }
+        panel = nil
+        existing.contentView = nil
+        existing.orderOut(nil)
+        existing.close()
+    }
+
+    private func makePanel(frame: NSRect, interactive: Bool) -> NSPanel {
+        let panel = NSPanel(
+            contentRect: frame,
+            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = true
+        // Above full-screen apps' toolbar windows (level 26), which sit over .statusBar.
+        panel.level = .screenSaver
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = !interactive
+        panel.hidesOnDeactivate = false
+        panel.canHide = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.contentView = NSHostingView(rootView: OverlayView(model: model))
+        panel.animationBehavior = .none
+        return panel
+    }
+
     /// Bottom-center of the screen the user is typing on, just above the Dock.
-    private func position() {
-        let found = NSScreen.screens.count == 1 ? NSScreen.screens.first : Self.frontmostWindowScreen()
+    private func position(_ panel: NSPanel, on screen: NSScreen? = nil) {
+        guard let visible = (screen ?? Self.targetScreen())?.visibleFrame else { return }
+        let frame = Self.panelFrame(forVisibleFrame: visible, width: panel.frame.width)
+        panel.setFrameOrigin(frame.origin)
+    }
+
+    private static func targetScreen() -> NSScreen? {
+        let found = NSScreen.screens.count == 1 ? NSScreen.screens.first : frontmostWindowScreen()
         if found == nil {
             Log.info("overlay: no window found for \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"); using mouse screen")
         }
-        let screen = found ?? Self.mouseScreen() ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return }
-        let size = panel.frame.size
-        panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 28))
+        return found ?? mouseScreen() ?? NSScreen.main
     }
+
+    private static func displayID(of screen: NSScreen?) -> CGDirectDisplayID? {
+        screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }
+
+    private static func screenChanged(from current: NSScreen?, to target: NSScreen?) -> Bool {
+        guard let targetID = displayID(of: target) else { return false }
+        return displayID(of: current) != targetID
+    }
+
+    static func panelWidth(for phase: Phase) -> CGFloat {
+        phase.isAudioReady ? audioReadyWidth : defaultWidth
+    }
+
+    static func panelFrame(forVisibleFrame visible: NSRect, width: CGFloat) -> NSRect {
+        NSRect(
+            x: visible.midX - width / 2,
+            y: visible.minY + 28,
+            width: width,
+            height: panelHeight
+        )
+    }
+
+    /// Exposed for tests inspecting the live panel lifecycle.
+    var activePanelForTesting: NSPanel? { panel }
 
     /// Screen holding the frontmost app's topmost window. The mouse can sit on another
     /// display (common with a full-screen app), so it is only a fallback.
     private static func frontmostWindowScreen() -> NSScreen? {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              let primary = NSScreen.screens.first,
+              let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first,
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]]
         else { return nil }
@@ -179,14 +279,29 @@ final class Overlay {
                   let bounds = CGRect(dictionaryRepresentation: dict),
                   bounds.width >= 100, bounds.height >= 100
             else { continue }
-            // CG window bounds are top-left based on the primary display; flip to AppKit.
-            let rect = NSRect(x: bounds.minX, y: primary.frame.maxY - bounds.maxY,
-                              width: bounds.width, height: bounds.height)
-            return NSScreen.screens.max { a, b in
-                area(a.frame.intersection(rect)) < area(b.frame.intersection(rect))
-            }.flatMap { area($0.frame.intersection(rect)) > 0 ? $0 : nil }
+            if let index = bestScreenIndex(
+                forCGWindowBounds: bounds,
+                primaryFrame: primary.frame,
+                screenFrames: NSScreen.screens.map(\.frame)
+            ) {
+                return NSScreen.screens[index]
+            }
+            return nil
         }
         return nil
+    }
+
+    static func bestScreenIndex(forCGWindowBounds bounds: CGRect, primaryFrame: NSRect, screenFrames: [NSRect]) -> Int? {
+        // CG window bounds are top-left based on the primary display; flip to AppKit.
+        let rect = NSRect(
+            x: bounds.minX,
+            y: primaryFrame.maxY - bounds.maxY,
+            width: bounds.width,
+            height: bounds.height
+        )
+        return screenFrames.indices.max { a, b in
+            area(screenFrames[a].intersection(rect)) < area(screenFrames[b].intersection(rect))
+        }.flatMap { area(screenFrames[$0].intersection(rect)) > 0 ? $0 : nil }
     }
 
     private static func mouseScreen() -> NSScreen? {
